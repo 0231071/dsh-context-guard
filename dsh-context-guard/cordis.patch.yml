@@ -1,0 +1,14 @@
+# Context guard: one Host row at its shipped defaults. Every knob is optional and
+# documented in README.md; this repository keeps the row free of machine-specific
+# paths, so a local trace is configured on the profile's own patch layer instead:
+#
+#   - id: context-guard
+#     config:
+#       debugLog: '<absolute path to a log file>'
+#
+# No compaction backend is mounted here: the agent's own preset supplies it, and
+# the guard reads it from the finished turn's agent context (see "Where the
+# compaction backend lives" in README.md).
+- insert:
+    - id: context-guard
+      name: '@local/dsh-context-guard'

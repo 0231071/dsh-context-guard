@@ -1,0 +1,16 @@
+# Local development artefacts: handoff documents, decision traces, decoded logs.
+handoff-out/
+*.log
+*.zstd
+.tmp/
+
+# Node
+node_modules/
+npm-debug.log*
+pnpm-debug.log*
+
+# Editors and OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

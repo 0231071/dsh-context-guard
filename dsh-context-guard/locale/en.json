@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Context guard",
+    "description": "Watches context-window usage after every finished turn. Above 35% it compacts the conversation automatically; once a session has been compacted twice, reaching 30% again hands the work to a new session in the same working directory, started automatically from a handoff document. It costs one extra model call per compaction and per handoff, writes the handoff document to the OS temporary directory, and does nothing while disabled."
+  }
+}

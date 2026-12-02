@@ -1,0 +1,22 @@
+{
+  "name": "@local/dsh-context-guard",
+  "version": "0.2.2",
+  "private": true,
+  "type": "module",
+  "description": "Watches context-window usage after every turn, compacts above 35%, and hands the work to a fresh session once repeated compaction stops paying off.",
+  "exports": {
+    ".": "./index.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "icon.svg",
+    "README.md"
+  ],
+  "dsh": {
+    "bundle": { "patch": "./cordis.patch.yml" }
+  }
+}

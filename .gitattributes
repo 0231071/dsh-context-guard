@@ -1,0 +1,4 @@
+# Normalise line endings so the bundle behaves the same on every platform.
+* text=auto eol=lf
+*.svg text eol=lf
+*.png binary
