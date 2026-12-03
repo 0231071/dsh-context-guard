@@ -30,6 +30,14 @@ builds anything (falling back to disarming if the pause is rejected), so the
 successor is the only session still driving the work. The goal's phase stays
 `paused` in the old session — the user can resume it if they go back.
 
+**A turn ending is not the work ending.** A session that spawned continuable
+subagents can finish its own turn while the children keep running, so the handoff
+waits until no descendant session of this one is mid-work: while one is, the turn
+is only compacted, and the handoff is deferred to the next turn end with a trace
+line naming the sessions still working. The check follows the `parentSession`
+chain, so a working grandchild holds it back too; ordinary forks are not
+descendants and do not.
+
 The successor is created inside the **source session's workspace**
 (`session.create` takes either a workspace or a bare `cwd`, never both; naming the
 workspace is what puts it in the same sidebar group as the session it continues).
@@ -149,7 +157,7 @@ identifies nothing and is dropped).
 ## Verification
 
 `tests/guard.test.mjs` in the bundle's parent directory drives the plugin against
-stubbed Cordis surfaces. 29 checks, run with `node tests/guard.test.mjs`:
+stubbed Cordis surfaces. 32 checks, run with `node tests/guard.test.mjs`:
 
 - the four threshold outcomes, and that an uncompacted session is never moved out
   even when a compaction attempt has nothing to cut;
@@ -157,6 +165,8 @@ stubbed Cordis surfaces. 29 checks, run with `node tests/guard.test.mjs`:
   and the one retry after a `busy` rejection;
 - the source goal being paused before the successor exists, a non-active goal
   being left untouched, and the disarm fallback;
+- the handoff being deferred while a subagent (or a grandchild) is still working,
+  and resuming once it finished;
 - the successor `create` + `prompt` (workspace membership, workspace matched by
   directory, `queue` mode, document text, the `【自动交接】` title marker), one
   successor per session across a prompt retry **and across a reload**, the

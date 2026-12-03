@@ -39,7 +39,8 @@ function makeHarness(options = {}) {
       measure: () => (options.measureFails ? (() => { throw new Error('measurement unavailable') })() : { totalTokens: tokens }),
     },
     agents: {
-      get: (id) => (id === sessionId ? agent : undefined),
+      get: (id) => (id === sessionId ? agent : (options.children ?? []).find(child => child.id === id)),
+      list: () => [agent, ...(options.children ?? [])],
     },
   }
 
@@ -108,6 +109,18 @@ function llmReturning(text) {
     async *stream() {
       yield { type: 'text-delta', index: 0, text }
       yield { type: 'finish', reason: { kind: 'stop' } }
+    },
+  }
+}
+
+/** A live subagent session as the agent registry would report it. */
+function childAgent({ id, parentId, lastType, origin = 'subagent' }) {
+  return {
+    id,
+    session: {
+      id,
+      header: { cwd: process.cwd(), origin, parentSession: parentId },
+      snapshotEvents: () => [{ type: 'turn/start' }, { type: lastType }],
     },
   }
 }
@@ -642,6 +655,75 @@ try {
     apply(h.ctx, { handoffDir: join(directory, 'wspath') })
     await h.emission()
     assert.deepEqual(requests, [{ workspaceId: 'ws-easy' }])
+  })
+
+  // 30. A turn can end while its subagents keep running; handing off there would
+  //     freeze a half-finished picture and leave the children working.
+  await check('defers the handoff while a subagent is still working', async () => {
+    const events = [{ type: 'compaction/summary' }, { type: 'compaction/summary' }]
+    const order = []
+    const goals = {
+      get: () => ({ id: 'goal-1', revision: 1, phase: 'active' }),
+      pause: () => { order.push('pause') },
+    }
+    const controller = {
+      create: async () => { order.push('create'); return { sessionId: 'successor-early' } },
+      prompt: async () => { order.push('prompt'); return { accepted: true } },
+    }
+    const h = makeHarness({
+      tokens: 400,
+      events,
+      children: [childAgent({ id: 'child-running', parentId: 'agent-session', lastType: 'step/start' })],
+      services: { llm: llmReturning('# H'), skills, sessionController: controller, goals },
+    })
+    apply(h.ctx, { handoffDir: join(directory, 'busy-child') })
+    await h.emission()
+    assert.deepEqual(order, [], 'no successor and no goal pause while the child works')
+    assert.equal(h.compactionCalls.length, 1, 'the session keeps being maintained instead')
+    assert.ok(h.logs.some(([, text]) => text.includes('still working')))
+  })
+
+  // 31. Once the subagent finished, the same session is handed off.
+  await check('hands off once the subagent finished', async () => {
+    const events = [{ type: 'compaction/summary' }, { type: 'compaction/summary' }]
+    const order = []
+    const goals = { get: () => undefined, pause: () => { order.push('pause') } }
+    const controller = {
+      create: async () => { order.push('create'); return { sessionId: 'successor-done' } },
+      prompt: async () => { order.push('prompt'); return { accepted: true } },
+    }
+    const h = makeHarness({
+      tokens: 400,
+      events,
+      children: [childAgent({ id: 'child-done', parentId: 'agent-session', lastType: 'turn/end' })],
+      services: { llm: llmReturning('# H'), skills, sessionController: controller, goals },
+    })
+    apply(h.ctx, { handoffDir: join(directory, 'child-done') })
+    await h.emission()
+    assert.deepEqual(order, ['create', 'prompt'])
+    assert.equal(h.compactionCalls.length, 0)
+  })
+
+  // 32. A grandchild that is still working also holds the handoff back.
+  await check('follows the subagent chain to a working grandchild', async () => {
+    const events = [{ type: 'compaction/summary' }, { type: 'compaction/summary' }]
+    const controller = {
+      create: async () => ({ sessionId: 'successor-chain' }),
+      prompt: async () => ({ accepted: true }),
+    }
+    const h = makeHarness({
+      tokens: 400,
+      events,
+      children: [
+        childAgent({ id: 'child-idle', parentId: 'agent-session', lastType: 'turn/end' }),
+        childAgent({ id: 'grandchild-running', parentId: 'child-idle', lastType: 'tool/result' }),
+      ],
+      services: { llm: llmReturning('# H'), skills, sessionController: controller },
+    })
+    apply(h.ctx, { handoffDir: join(directory, 'grandchild') })
+    await h.emission()
+    assert.equal(h.compactionCalls.length, 1, 'still deferred: the grandchild is working')
+    assert.ok(h.logs.some(([, text]) => text.includes('still working')))
   })
 
   console.log(`\n${passes.length} checks passed`)

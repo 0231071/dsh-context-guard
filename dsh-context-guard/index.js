@@ -47,7 +47,7 @@ Redact secrets, credentials, and personal data.`
 const IDLE_WAIT_MS = 5_000
 
 /** Reported on activation so a trace identifies which build is live. */
-const VERSION = '0.2.2'
+const VERSION = '0.2.3'
 
 /** Largest output budget a truncated summarization retries with. */
 const HANDOFF_TOKEN_CEILING = 32_000
@@ -239,11 +239,21 @@ export function apply(ctx, config) {
       // of recorded compactions, so an uncompacted session is never moved.
       const worn = compactions >= policy.minCompactionsBeforeHandoff && ratio >= policy.handoffRatio
       if (worn && !state.handedOff) {
-        await handoff(session, agent, ratio, compactions)
-        return
+        const busy = busyDescendants(session)
+        if (busy.length === 0) {
+          await handoff(session, agent, ratio, compactions)
+          return
+        }
+        // The children are the work in progress; hand the session over once they
+        // are done, and keep maintaining this one until then.
+        trace(`handoff deferred: ${busy.length} subagent session(s) still working (${busy.map(shortId).join(',')})`)
+        ctx.logger.info(
+          `context-guard: deferring the handoff of ${shortId(session.id)}; `
+          + `${busy.length} subagent session(s) are still working`,
+        )
       }
       if (!(ratio > policy.compactRatio)) {
-        trace('skip: worn and already handed off; compaction is not warranted yet')
+        trace('skip: nothing further to do this turn')
         return
       }
 
@@ -444,6 +454,80 @@ export function apply(ctx, config) {
   }
 
   /**
+   * Live subagent sessions of this one that are still mid-work.
+   *
+   * A turn ending does not mean the work stopped: a session that spawns
+   * continuable subagents ends its turn while the children keep running. Handing
+   * off there would freeze a half-finished picture into the document and leave
+   * the children working for a session that is supposed to be replaced.
+   *
+   * @param session - session being evaluated.
+   * @returns ids of descendant sessions whose last recorded event is not a turn end.
+   */
+  function busyDescendants(session) {
+    const registry = ctx.agents
+    if (registry === undefined || typeof registry.list !== 'function') return []
+    let live
+    try {
+      live = registry.list()
+    } catch {
+      return []
+    }
+    if (!Array.isArray(live)) return []
+    const sessions = new Map()
+    const parents = new Map()
+    for (const candidate of live) {
+      const child = candidate?.session
+      if (child === undefined || typeof child.id !== 'string') continue
+      if (child.id === session.id) continue
+      sessions.set(child.id, child)
+      const parent = child.header?.parentSession
+      if (typeof parent === 'string') parents.set(child.id, parent)
+    }
+    const busy = []
+    for (const [id, child] of sessions) {
+      // Ordinary forks may record a source session here; only subagent children
+      // are work this session is still waiting on.
+      if (child.header?.origin !== 'subagent') continue
+      if (!descendsFrom(id, session.id, parents)) continue
+      if (midWork(child)) busy.push(id)
+    }
+    return busy
+  }
+
+  /**
+   * @param id - session id.
+   * @param ancestor - session id expected somewhere up the chain.
+   * @param parents - child id to parent id map.
+   * @returns whether the chain reaches the ancestor.
+   */
+  function descendsFrom(id, ancestor, parents) {
+    let cursor = parents.get(id)
+    for (let depth = 0; depth < 16 && cursor !== undefined; depth += 1) {
+      if (cursor === ancestor) return true
+      cursor = parents.get(cursor)
+    }
+    return false
+  }
+
+  /**
+   * @param session - descendant session.
+   * @returns whether its log stops short of a turn end, i.e. it is still working.
+   */
+  function midWork(session) {
+    if (typeof session.snapshotEvents !== 'function') return false
+    let events
+    try {
+      events = session.snapshotEvents()
+    } catch {
+      return false
+    }
+    if (!Array.isArray(events) || events.length === 0) return false
+    const type = events[events.length - 1]?.type
+    return type !== 'turn/end' && type !== 'session/end' && type !== 'session/end-seed'
+  }
+
+  /**
    * Stop a goal-driven source session from starting another round.
    *
    * A session with an armed goal resumes by itself at quiescence, so handing off
@@ -503,6 +587,10 @@ export function apply(ctx, config) {
   async function handoff(session, agent, ratio, compactions) {
     const state = stateOf(session)
     if (state.handedOff) return
+    if (busyDescendants(session).length > 0) {
+      trace('handoff: descendants are still working; not handing off')
+      return
+    }
     // Stop the source before anything else: a goal-driven session starts its next
     // round on its own, so leaving it armed means the replaced session keeps
     // working in parallel with the one that is supposed to take over.
