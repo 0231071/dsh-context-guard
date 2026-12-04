@@ -47,7 +47,7 @@ Redact secrets, credentials, and personal data.`
 const IDLE_WAIT_MS = 5_000
 
 /** Reported on activation so a trace identifies which build is live. */
-const VERSION = '0.2.3'
+const VERSION = '0.2.4'
 
 /** Largest output budget a truncated summarization retries with. */
 const HANDOFF_TOKEN_CEILING = 32_000
@@ -148,6 +148,16 @@ export function apply(ctx, config) {
     if (await handedOffBefore(session.id)) {
       state.handedOff = true
       trace('hydrated: this session was handed off in an earlier run')
+      return
+    }
+    // A fork continues the work of the session it was copied from, including the
+    // fact that this line already has a successor. Creating a second one would
+    // put two sessions on the same job.
+    for (const ancestor of ancestorsOf(session)) {
+      if (!(await handedOffBefore(ancestor))) continue
+      state.handedOff = true
+      trace(`hydrated: ${shortId(ancestor)} was handed off before; this fork continues it`)
+      return
     }
   }
 
@@ -239,17 +249,18 @@ export function apply(ctx, config) {
       // of recorded compactions, so an uncompacted session is never moved.
       const worn = compactions >= policy.minCompactionsBeforeHandoff && ratio >= policy.handoffRatio
       if (worn && !state.handedOff) {
-        const busy = busyDescendants(session)
-        if (busy.length === 0) {
+        const pending = pendingWork(session)
+        if (pending.descendants.length === 0 && pending.ancestors.length === 0) {
           await handoff(session, agent, ratio, compactions)
           return
         }
-        // The children are the work in progress; hand the session over once they
-        // are done, and keep maintaining this one until then.
-        trace(`handoff deferred: ${busy.length} subagent session(s) still working (${busy.map(shortId).join(',')})`)
+        // The work is still in flight, in this session's children or in the
+        // session this one was forked from; hand over once it is quiet, and keep
+        // maintaining this one until then.
+        trace(`handoff deferred: ${describePending(pending)}`)
         ctx.logger.info(
           `context-guard: deferring the handoff of ${shortId(session.id)}; `
-          + `${busy.length} subagent session(s) are still working`,
+          + describePending(pending),
         )
       }
       if (!(ratio > policy.compactRatio)) {
@@ -454,45 +465,96 @@ export function apply(ctx, config) {
   }
 
   /**
-   * Live subagent sessions of this one that are still mid-work.
+   * Session ids this log was inherited from.
+   *
+   * A fork copies the source log verbatim and records nothing in its header about
+   * where it came from, so the copied records are the only durable pointer back:
+   * a background job keeps the id of the session that ran it. Those ids name the
+   * sessions whose work this one continues.
+   *
+   * @param session - session to inspect.
+   * @returns ancestor ids, or an empty list when the log cannot be read.
+   */
+  function ancestorsOf(session) {
+    const events = recordedEvents(session)
+    if (events === undefined) return []
+    const found = new Set()
+    for (const event of events) {
+      if (event.type !== 'job/registered' && event.type !== 'job/settled') continue
+      const owner = event.data?.owner
+      if (typeof owner !== 'string' || owner.length === 0) continue
+      if (owner === session.id) continue
+      found.add(owner)
+      if (found.size >= 8) break
+    }
+    return [...found]
+  }
+
+  /**
+   * Work this session is still waiting on.
    *
    * A turn ending does not mean the work stopped: a session that spawns
-   * continuable subagents ends its turn while the children keep running. Handing
-   * off there would freeze a half-finished picture into the document and leave
-   * the children working for a session that is supposed to be replaced.
+   * continuable subagents ends its turn while the children keep running, and a
+   * fork ends its turn while the session it was copied from keeps running. Handing
+   * off there freezes a half-finished picture into the document and leaves the
+   * real work running for a session that is about to be replaced — or, worse,
+   * starts a second session on the same job.
    *
    * @param session - session being evaluated.
-   * @returns ids of descendant sessions whose last recorded event is not a turn end.
+   * @returns ids of descendants still working, and of working ancestor sessions.
    */
-  function busyDescendants(session) {
+  function pendingWork(session) {
+    const pending = { descendants: [], ancestors: [] }
     const registry = ctx.agents
-    if (registry === undefined || typeof registry.list !== 'function') return []
+    if (registry === undefined || typeof registry.list !== 'function') return pending
     let live
     try {
       live = registry.list()
     } catch {
-      return []
+      return pending
     }
-    if (!Array.isArray(live)) return []
+    if (!Array.isArray(live)) return pending
+    // Children spawned before a fork still name the pre-fork session as their
+    // parent, so this line is everything reachable from either id.
+    const ancestry = ancestorsOf(session)
+    const roots = [session.id, ...ancestry]
     const sessions = new Map()
     const parents = new Map()
     for (const candidate of live) {
-      const child = candidate?.session
-      if (child === undefined || typeof child.id !== 'string') continue
-      if (child.id === session.id) continue
-      sessions.set(child.id, child)
-      const parent = child.header?.parentSession
-      if (typeof parent === 'string') parents.set(child.id, parent)
+      const other = candidate?.session
+      if (other === undefined || typeof other.id !== 'string') continue
+      if (other.id === session.id) continue
+      sessions.set(other.id, other)
+      const parent = other.header?.parentSession
+      if (typeof parent === 'string') parents.set(other.id, parent)
     }
-    const busy = []
-    for (const [id, child] of sessions) {
+    for (const [id, other] of sessions) {
       // Ordinary forks may record a source session here; only subagent children
       // are work this session is still waiting on.
-      if (child.header?.origin !== 'subagent') continue
-      if (!descendsFrom(id, session.id, parents)) continue
-      if (midWork(child)) busy.push(id)
+      if (other.header?.origin === 'subagent') {
+        if (!roots.some(root => descendsFrom(id, root, parents))) continue
+        if (midWork(other)) pending.descendants.push(id)
+        continue
+      }
+      if (ancestry.includes(id) && midWork(other)) pending.ancestors.push(id)
     }
-    return busy
+    return pending
+  }
+
+  /**
+   * @param pending - result of {@link pendingWork}.
+   * @returns one trace line naming the sessions that hold the handoff back.
+   */
+  function describePending(pending) {
+    const parts = []
+    if (pending.descendants.length > 0) {
+      const ids = pending.descendants.map(shortId).join(',')
+      parts.push(`${pending.descendants.length} subagent session(s) still working (${ids})`)
+    }
+    if (pending.ancestors.length > 0) {
+      parts.push(`ancestor session ${pending.ancestors.map(shortId).join(',')} is still working`)
+    }
+    return parts.join('; ')
   }
 
   /**
@@ -587,8 +649,9 @@ export function apply(ctx, config) {
   async function handoff(session, agent, ratio, compactions) {
     const state = stateOf(session)
     if (state.handedOff) return
-    if (busyDescendants(session).length > 0) {
-      trace('handoff: descendants are still working; not handing off')
+    const pending = pendingWork(session)
+    if (pending.descendants.length > 0 || pending.ancestors.length > 0) {
+      trace(`handoff: ${describePending(pending)}; not handing off`)
       return
     }
     // Stop the source before anything else: a goal-driven session starts its next

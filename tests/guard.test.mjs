@@ -1,6 +1,6 @@
 // Offline verification of the context-guard decision logic with stubbed Cordis surfaces.
 import assert from 'node:assert/strict'
-import { mkdtemp, readdir, readFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readdir, readFile, writeFile } from 'node:fs/promises'
 import { rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -724,6 +724,111 @@ try {
     await h.emission()
     assert.equal(h.compactionCalls.length, 1, 'still deferred: the grandchild is working')
     assert.ok(h.logs.some(([, text]) => text.includes('still working')))
+  })
+
+  // 33. A fork inherits its source log, job records included; children spawned
+  //     before the fork still name the pre-fork session as their parent.
+  await check('defers while a child spawned before the fork is still working', async () => {
+    const events = [
+      { type: 'job/registered', data: { owner: 'session-origin' } },
+      { type: 'compaction/summary' },
+      { type: 'compaction/summary' },
+    ]
+    const order = []
+    const controller = {
+      create: async () => { order.push('create'); return { sessionId: 'successor-fork-child' } },
+      prompt: async () => { order.push('prompt'); return { accepted: true } },
+    }
+    const h = makeHarness({
+      tokens: 400,
+      events,
+      children: [childAgent({ id: 'pre-fork-child', parentId: 'session-origin', lastType: 'step/start' })],
+      services: { llm: llmReturning('# H'), skills, sessionController: controller },
+    })
+    apply(h.ctx, { handoffDir: join(directory, 'fork-child') })
+    await h.emission()
+    assert.deepEqual(order, [], 'the copied lineage still owns the work')
+    assert.equal(h.compactionCalls.length, 1)
+    assert.ok(h.logs.some(([, text]) => text.includes('still working')))
+  })
+
+  // 34. The session a fork was copied from is itself still running.
+  await check('defers while the session it was forked from is still working', async () => {
+    const events = [
+      { type: 'job/registered', data: { owner: 'session-origin' } },
+      { type: 'compaction/summary' },
+      { type: 'compaction/summary' },
+    ]
+    const order = []
+    const controller = {
+      create: async () => { order.push('create'); return { sessionId: 'successor-origin-busy' } },
+      prompt: async () => { order.push('prompt'); return { accepted: true } },
+    }
+    const h = makeHarness({
+      tokens: 400,
+      events,
+      children: [childAgent({ id: 'session-origin', parentId: undefined, origin: 'ordinary', lastType: 'step/start' })],
+      services: { llm: llmReturning('# H'), skills, sessionController: controller },
+    })
+    apply(h.ctx, { handoffDir: join(directory, 'fork-origin-busy') })
+    await h.emission()
+    assert.deepEqual(order, [])
+    assert.equal(h.compactionCalls.length, 1)
+    assert.ok(h.logs.some(([, text]) => text.includes('ancestor session')))
+  })
+
+  // 35. ...and once that source session is idle, the fork may hand over.
+  await check('hands off once the session it was forked from is idle', async () => {
+    const events = [
+      { type: 'job/registered', data: { owner: 'session-origin' } },
+      { type: 'compaction/summary' },
+      { type: 'compaction/summary' },
+    ]
+    const order = []
+    const controller = {
+      create: async () => { order.push('create'); return { sessionId: 'successor-fork' } },
+      prompt: async () => { order.push('prompt'); return { accepted: true } },
+    }
+    const h = makeHarness({
+      tokens: 400,
+      events,
+      children: [childAgent({ id: 'session-origin', parentId: undefined, origin: 'ordinary', lastType: 'turn/end' })],
+      services: { llm: llmReturning('# H'), skills, sessionController: controller },
+    })
+    apply(h.ctx, { handoffDir: join(directory, 'fork-origin-idle') })
+    await h.emission()
+    assert.deepEqual(order, ['create', 'prompt'])
+    assert.equal(h.compactionCalls.length, 0)
+  })
+
+  // 36. A fork of a line that already got a successor does not get a second one.
+  await check('does not hand off a fork of an already handed-off line', async () => {
+    const dir = join(directory, 'fork-ledger')
+    await mkdir(dir, { recursive: true })
+    await writeFile(
+      join(dir, 'dsh-context-guard-handoffs.json'),
+      JSON.stringify({ 'session-origin': { successorId: 'successor-earlier' } }),
+      'utf8',
+    )
+    const events = [
+      { type: 'job/registered', data: { owner: 'session-origin' } },
+      { type: 'compaction/summary' },
+      { type: 'compaction/summary' },
+    ]
+    const order = []
+    const controller = {
+      create: async () => { order.push('create'); return { sessionId: 'successor-fork-ledger' } },
+      prompt: async () => { order.push('prompt'); return { accepted: true } },
+    }
+    const h = makeHarness({
+      tokens: 400,
+      events,
+      services: { llm: llmReturning('# H'), skills, sessionController: controller },
+    })
+    apply(h.ctx, { handoffDir: dir })
+    await h.emission()
+    assert.deepEqual(order, [], 'one successor per line, not one per session id')
+    assert.equal(h.compactionCalls.length, 1, 'the window is still maintained')
   })
 
   console.log(`\n${passes.length} checks passed`)
