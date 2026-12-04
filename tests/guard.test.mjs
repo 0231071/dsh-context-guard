@@ -4,7 +4,7 @@ import { mkdir, mkdtemp, readdir, readFile, writeFile } from 'node:fs/promises'
 import { rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { apply } from '../dsh-context-guard/index.js'
+import { apply, whenIdle } from '../dsh-context-guard/index.js'
 
 const WINDOW = 1000
 
@@ -84,9 +84,15 @@ function makeHarness(options = {}) {
   return harness
 }
 
-/** Let the fire-and-forget evaluation, including real file I/O, settle. */
+/**
+ * Let the fire-and-forget evaluation, including real file I/O, settle.
+ *
+ * This waits for the plugin to report its own completion rather than sleeping on
+ * a wall clock, so a slow machine cannot make a check read state that has not been
+ * written yet, and a fast one does not pay a fixed delay.
+ */
 async function drain() {
-  await new Promise(resolve => setTimeout(resolve, 150))
+  await whenIdle()
 }
 
 const directory = await mkdtemp(join(tmpdir(), 'context-guard-test-'))
@@ -988,6 +994,20 @@ try {
     await h.emission()
     assert.deepEqual(order, [], 'the nearest ancestor is still being scanned')
     assert.ok(h.logs.some(([, text]) => text.includes('ancestor session')))
+  })
+
+  // 42. The runtime may drop the deprecated reader; the degradation must be
+  //     visible once rather than silently reintroducing the fork bug.
+  await check('warns once when the runtime stops exposing the event log', async () => {
+    const h = makeHarness({ tokens: 100 })
+    delete h.session.snapshotEvents
+    apply(h.ctx, { dryRun: true })
+    await h.emission()
+    await h.emission()
+    const warnings = h.logs.filter(([level]) => level === 'warn')
+    assert.equal(warnings.length, 1, 'reported once, not on every turn')
+    assert.match(warnings[0][1], /snapshotEvents/)
+    assert.match(warnings[0][1], /fork can no longer be recognised as a continuation/)
   })
 
   console.log(`\n${passes.length} checks passed`)

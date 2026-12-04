@@ -47,13 +47,48 @@ Redact secrets, credentials, and personal data.`
 const IDLE_WAIT_MS = 5_000
 
 /** Reported on activation so a trace identifies which build is live. */
-const VERSION = '0.2.5'
+const VERSION = '0.2.6'
 
 /** Largest output budget a truncated summarization retries with. */
 const HANDOFF_TOKEN_CEILING = 32_000
 
 /** Most distinct ancestor ids recovered from one log before the scan stops. */
 const MAX_ANCESTORS = 8
+
+/** Reported once when the runtime stops exposing the deprecated event log. */
+const NO_EVENT_LOG = 'this runtime does not expose session.snapshotEvents(); compaction counts '
+  + 'restart at zero and a fork can no longer be recognised as a continuation'
+
+/** Reported once when the event log exists but cannot be read. */
+const NO_EVENT_LOG_FAILED = 'reading the session event log failed; compaction counts restart at '
+  + 'zero and a fork can no longer be recognised as a continuation'
+
+/** Evaluations started here and not finished yet, so a caller can wait for them. */
+const inFlight = new Set()
+
+/**
+ * Resolve once every evaluation this plugin started has settled.
+ *
+ * The `session/event` handler deliberately does not hand its promise back — the
+ * host must never wait on a handoff, which can take minutes — so this is how the
+ * offline tests observe completion instead of sleeping on a wall clock. Nothing in
+ * the running plugin calls it.
+ *
+ * @param timeoutMs - how long to wait before reporting the leftovers.
+ * @returns a promise resolving when no evaluation is running.
+ */
+export async function whenIdle(timeoutMs = 10_000) {
+  const deadline = Date.now() + timeoutMs
+  while (inFlight.size > 0) {
+    if (Date.now() > deadline) {
+      throw new Error(`${inFlight.size} context-guard evaluation(s) did not settle in ${timeoutMs}ms`)
+    }
+    await Promise.race([
+      Promise.allSettled([...inFlight]),
+      new Promise((resolve) => { setTimeout(resolve, 25).unref() }),
+    ])
+  }
+}
 
 /** The extra framing appended after the skill instructions. */
 const HANDOFF_RULES = `Rules for this document:
@@ -116,10 +151,13 @@ export function apply(ctx, config) {
     }
     if (event.type !== 'turn/end') return
     trace(`turn/end session=${shortId(session.id)} origin=${session.header.origin ?? 'ordinary'}`)
-    void evaluate(session).catch((error) => {
-      warn(ctx, session, `evaluation failed: ${messageOf(error)}`)
-      trace(`evaluation failed: ${messageOf(error)}`)
-    })
+    const running = evaluate(session)
+      .catch((error) => {
+        warn(ctx, session, `evaluation failed: ${messageOf(error)}`)
+        trace(`evaluation failed: ${messageOf(error)}`)
+      })
+      .finally(() => { inFlight.delete(running) })
+    inFlight.add(running)
   })
 
   function stateOf(session) {
@@ -377,14 +415,26 @@ export function apply(ctx, config) {
 
   /**
    * Read the durable event log when the runtime exposes it.
+   *
+   * Losing the reader is neither fatal nor silent. Compaction counts fall back to
+   * what this process saw itself, and a fork stops being recognisable as a
+   * continuation — which is the bug class this plugin exists to fix — so the
+   * degradation is reported once rather than discovered later.
+   *
    * @param session - session to read.
    * @returns the recorded events, or undefined when no reader is available.
    */
   function recordedEvents(session) {
-    if (typeof session.snapshotEvents !== 'function') return undefined
+    if (typeof session.snapshotEvents !== 'function') {
+      if (!warned.has(NO_EVENT_LOG)) trace('degraded: the runtime has no event log reader')
+      warnOnce(NO_EVENT_LOG)
+      return undefined
+    }
     try {
       return session.snapshotEvents()
     } catch {
+      if (!warned.has(NO_EVENT_LOG_FAILED)) trace('degraded: reading the event log failed')
+      warnOnce(NO_EVENT_LOG_FAILED)
       return undefined
     }
   }

@@ -175,7 +175,7 @@ identifies nothing and is dropped).
 ## Verification
 
 `tests/guard.test.mjs` in the bundle's parent directory drives the plugin against
-stubbed Cordis surfaces. 41 checks, run with `node tests/guard.test.mjs`:
+stubbed Cordis surfaces. 42 checks, run with `node tests/guard.test.mjs`:
 
 - the four threshold outcomes, and that an uncompacted session is never moved out
   even when a compaction attempt has nothing to cut;
@@ -202,7 +202,12 @@ stubbed Cordis surfaces. 41 checks, run with `node tests/guard.test.mjs`:
   carrying a cancellation signal;
 - the truncated-summary retry and the mechanical outline;
 - the mechanical document fallback, document naming, and the decision trace;
-- subagent skipping, configuration validation, and the report of the removed key.
+- subagent skipping, configuration validation, and the report of the removed key;
+- the runtime dropping the event-log reader being reported once, rather than
+  quietly reintroducing the fork bug.
+
+The suite waits for the plugin to report its own completion (`whenIdle()`) instead
+of sleeping on a wall clock, so a slow machine cannot read half-written state.
 
 ## What you see when it acts
 
@@ -227,7 +232,8 @@ every decision is available by pointing `debugLog` at a file.
   verdict. If it disappears, the plugin falls back to counting compactions it
   observed itself (so the "worn" threshold restarts at zero after a restart) and
   the lineage is no longer detectable, which means a fork is treated as a new
-  session.
+  session. That degradation is not silent: the first turn that hits it logs one
+  warning saying so, because it re-opens the very bug this plugin exists to fix.
 - The lineage is recovered from the records a fork copies: background-job owners,
   and the spawn catalog cross-checked against each live child's own parent link. A
   session with neither — one that never ran a background job and never spawned a
