@@ -41,14 +41,20 @@ chain, so a working grandchild holds it back too.
 its log under a new session id, and the copy records nothing about where it came
 from: the header has no `parentSession`, and children spawned before the fork still
 name the pre-fork id as their parent. The plugin therefore recovers the lineage from
-the copied records themselves — a background job keeps the id of the session that
-ran it — and treats this line as everything reachable from either id. That has two
-consequences: a working child of the pre-fork session, and a pre-fork session that
-is itself still working, both hold the handoff back (traced as `ancestor session … is
-still working`); and a fork of a line that already received a successor never gets a
-second one, because the handoff record is checked along the lineage as well. Without
-this, a fork looks like a brand-new, never-handed-off session with no descendants,
-which is exactly how it used to produce a duplicate successor.
+the copied records themselves — the owner of a copied background job, or a copied
+spawn-catalog entry cross-checked against that child's live parent link — and treats
+this line as everything reachable from either id. That has two consequences: a
+working child of the pre-fork session, and a pre-fork session that is itself still
+working, both hold the handoff back; and a fork of a line that already received a
+successor never gets a second one, because the handoff record is checked along the
+lineage on **every** worn turn — the source can be handed off after the fork was
+made. Without this, a fork looks like a brand-new, never-handed-off session with no
+descendants, which is exactly how it used to produce a duplicate successor.
+
+"Still working" means an **open turn** — the last `turn/start` is newer than the last
+`turn/end` — not "the last event is not a turn end". An idle session routinely ends
+on `workspace/changes`, `compaction/end`, `job/settled` or `session/title`, and
+reading those as work in progress would hold a line's handoff back forever.
 
 The successor is created inside the **source session's workspace**
 (`session.create` takes either a workspace or a bare `cwd`, never both; naming the
@@ -169,7 +175,7 @@ identifies nothing and is dropped).
 ## Verification
 
 `tests/guard.test.mjs` in the bundle's parent directory drives the plugin against
-stubbed Cordis surfaces. 36 checks, run with `node tests/guard.test.mjs`:
+stubbed Cordis surfaces. 41 checks, run with `node tests/guard.test.mjs`:
 
 - the four threshold outcomes, and that an uncompacted session is never moved out
   even when a compaction attempt has nothing to cut;
@@ -183,6 +189,10 @@ stubbed Cordis surfaces. 36 checks, run with `node tests/guard.test.mjs`:
   pre-fork session itself still working, both hold it back, while an idle pre-fork
   session lets it through, and a fork of an already handed-off line is never given
   a second successor;
+- an idle session whose last event is not a turn end counting as idle, for the
+  session itself and for a child; the lineage record being rechecked after the
+  source is handed off mid-fork; the spawn-catalog fallback when the log has no job
+  records; and the nearest ancestor surviving a log with many older job owners;
 - the successor `create` + `prompt` (workspace membership, workspace matched by
   directory, `queue` mode, document text, the `【自动交接】` title marker), one
   successor per session across a prompt retry **and across a reload**, the
@@ -213,11 +223,20 @@ every decision is available by pointing `debugLog` at a file.
 - A session is handed off at most once; a failed handoff is retried on later
   turns and abandoned after three attempts, with a warning in the Host log.
 - Compaction counts come from `session.snapshotEvents()`, which the runtime marks
-  deprecated. If that reader disappears, the plugin falls back to counting
-  compactions it observed itself, so the "worn" threshold restarts at zero after
-  a restart.
-- The successor session is created in the background, so the UI keeps the
-  previous session selected.
+  deprecated. The same reader supplies the fork lineage and the "still working"
+  verdict. If it disappears, the plugin falls back to counting compactions it
+  observed itself (so the "worn" threshold restarts at zero after a restart) and
+  the lineage is no longer detectable, which means a fork is treated as a new
+  session.
+- The lineage is recovered from the records a fork copies: background-job owners,
+  and the spawn catalog cross-checked against each live child's own parent link. A
+  session with neither — one that never ran a background job and never spawned a
+  subagent — cannot be recognised as a continuation.
+- A fork is never handed off while it can be recognised as continuing a line that
+  already has a successor; it keeps being compacted instead, and the Host log says
+  so once. This holds even when that successor has itself gone quiet.
+- A successor session is created in the background, so the UI keeps the previous
+  session selected.
 - The handoff document contains the conversation itself; the instruction to
   redact secrets is guidance to the model, not a guarantee.
 - The plugin is profile-wide: every ordinary session of the profile is watched,

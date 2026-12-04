@@ -1,6 +1,6 @@
 {
   "name": "@local/dsh-context-guard",
-  "version": "0.2.4",
+  "version": "0.2.5",
   "private": true,
   "type": "module",
   "description": "Watches context-window usage after every turn, compacts above 35%, and hands the work to a fresh session once repeated compaction stops paying off.",

@@ -54,8 +54,13 @@ function makeHarness(options = {}) {
     requestHeader: () => ({ config: { provider: 'p', model: 'm' } }),
     snapshotEvents: () => (options.events ?? []),
   }
+  // The real registry hands back agents that carry their own session; expose the
+  // same shape so the self-skip path is exercised rather than merely assumed.
+  agent.session = session
 
   const emit = (event) => events['session/event']?.(session, event)
+  /** Deliver an event for another session through the same plugin instance. */
+  const emitAs = (target, event) => events['session/event']?.(target, event)
   const emission = async () => {
     emit({ type: 'turn/end' })
     await drain()
@@ -70,6 +75,7 @@ function makeHarness(options = {}) {
     createdSessions,
     prompts,
     emit,
+    emitAs,
     emission,
     setTokens: (value) => { tokens = value },
     engine,
@@ -114,13 +120,13 @@ function llmReturning(text) {
 }
 
 /** A live subagent session as the agent registry would report it. */
-function childAgent({ id, parentId, lastType, origin = 'subagent' }) {
+function childAgent({ id, parentId, lastType, origin = 'subagent', events }) {
   return {
     id,
     session: {
       id,
       header: { cwd: process.cwd(), origin, parentSession: parentId },
-      snapshotEvents: () => [{ type: 'turn/start' }, { type: lastType }],
+      snapshotEvents: () => events ?? [{ type: 'turn/start' }, { type: lastType }],
     },
   }
 }
@@ -829,6 +835,159 @@ try {
     await h.emission()
     assert.deepEqual(order, [], 'one successor per line, not one per session id')
     assert.equal(h.compactionCalls.length, 1, 'the window is still maintained')
+  })
+
+  // 37. An idle ancestor ends on events that are not a turn end; reading that as
+  //     "still working" would hold every handoff on the line back forever.
+  await check('hands off when the ancestor is idle but ends on a non-turn event', async () => {
+    const events = [
+      { type: 'job/registered', data: { owner: 'session-origin' } },
+      { type: 'compaction/summary' },
+      { type: 'compaction/summary' },
+    ]
+    const order = []
+    const controller = {
+      create: async () => { order.push('create'); return { sessionId: 'successor-idle-tail' } },
+      prompt: async () => { order.push('prompt'); return { accepted: true } },
+    }
+    const h = makeHarness({
+      tokens: 400,
+      events,
+      children: [childAgent({
+        id: 'session-origin',
+        origin: 'ordinary',
+        events: [{ type: 'turn/start' }, { type: 'turn/end' }, { type: 'compaction/end' }],
+      })],
+      services: { llm: llmReturning('# H'), skills, sessionController: controller },
+    })
+    apply(h.ctx, { handoffDir: join(directory, 'idle-tail') })
+    await h.emission()
+    assert.deepEqual(order, ['create', 'prompt'], 'a closed turn with a trailing event is idle')
+  })
+
+  // 38. Same rule for a child that already finished its turn.
+  await check('hands off when a subagent is idle but ends on a non-turn event', async () => {
+    const events = [{ type: 'compaction/summary' }, { type: 'compaction/summary' }]
+    const order = []
+    const controller = {
+      create: async () => { order.push('create'); return { sessionId: 'successor-child-tail' } },
+      prompt: async () => { order.push('prompt'); return { accepted: true } },
+    }
+    const h = makeHarness({
+      tokens: 400,
+      events,
+      children: [childAgent({
+        id: 'child-idle',
+        parentId: 'agent-session',
+        events: [{ type: 'turn/start' }, { type: 'turn/end' }, { type: 'workspace/changes' }],
+      })],
+      services: { llm: llmReturning('# H'), skills, sessionController: controller },
+    })
+    apply(h.ctx, { handoffDir: join(directory, 'child-idle-tail') })
+    await h.emission()
+    assert.deepEqual(order, ['create', 'prompt'])
+  })
+
+  // 39. The lineage record can appear after the fork's first turn: the source
+  //     session is handed off while the fork is already being evaluated.
+  await check('rechecks the handoff record on every worn turn', async () => {
+    const events = [
+      { type: 'job/registered', data: { owner: 'session-origin' } },
+      { type: 'compaction/summary' },
+      { type: 'compaction/summary' },
+    ]
+    const originState = { tail: 'step/start' }
+    const originAgent = childAgent({ id: 'session-origin', origin: 'ordinary' })
+    originAgent.session.snapshotEvents = () => [{ type: 'turn/start', seq: 0 }, { type: originState.tail, seq: 1 }]
+    const originSession = {
+      id: 'session-origin',
+      header: { cwd: process.cwd(), origin: 'ordinary' },
+      deriveMessages: () => [{ role: 'user', content: [{ type: 'text', text: 'origin work' }] }],
+      requestHeader: () => ({ config: { provider: 'p', model: 'm' } }),
+      snapshotEvents: () => ([
+        { type: 'compaction/summary', seq: 0 },
+        { type: 'compaction/summary', seq: 1 },
+      ]),
+    }
+    const order = []
+    const controller = {
+      create: async (request) => { order.push(`create:${request?.cwd ?? request?.workspaceId}`); return { sessionId: 'successor-recheck' } },
+      prompt: async () => { order.push('prompt'); return { accepted: true } },
+    }
+    const h = makeHarness({
+      tokens: 400,
+      events,
+      children: [originAgent],
+      services: { llm: llmReturning('# H'), skills, sessionController: controller },
+    })
+    apply(h.ctx, { handoffDir: join(directory, 'recheck') })
+    await h.emission()
+    assert.deepEqual(order, [], 'first turn: the source session is still working')
+
+    // The source session finishes and is handed off by the same plugin instance.
+    originState.tail = 'turn/end'
+    h.emitAs(originSession, { type: 'turn/end' })
+    await drain()
+    assert.equal(order.length, 2, 'the source itself was handed off once')
+    order.length = 0
+
+    await h.emission()
+    assert.deepEqual(order, [], 'the fork must not receive a successor of its own')
+    assert.ok(
+      h.logs.some(([, text]) => text.includes('already has a successor')),
+      'and it says why',
+    )
+  })
+
+  // 40. A session that only ever spawned subagents copies no job record; the spawn
+  //     catalog plus the child's own lineage still identifies the source.
+  await check('recovers the lineage from the spawn catalog when there are no jobs', async () => {
+    const events = [
+      { type: 'subagent/catalog', data: { childId: 'catalog-child' } },
+      { type: 'compaction/summary' },
+      { type: 'compaction/summary' },
+    ]
+    const order = []
+    const controller = {
+      create: async () => { order.push('create'); return { sessionId: 'successor-catalog' } },
+      prompt: async () => { order.push('prompt'); return { accepted: true } },
+    }
+    const h = makeHarness({
+      tokens: 400,
+      events,
+      children: [childAgent({ id: 'catalog-child', parentId: 'session-origin', lastType: 'step/start' })],
+      services: { llm: llmReturning('# H'), skills, sessionController: controller },
+    })
+    apply(h.ctx, { handoffDir: join(directory, 'catalog-lineage') })
+    await h.emission()
+    assert.deepEqual(order, [])
+    assert.ok(h.logs.some(([, text]) => text.includes('still working')))
+  })
+
+  // 41. The nearest ancestor must survive the cap even after many older owners.
+  await check('keeps the nearest ancestor when the log has many owners', async () => {
+    const owners = Array.from({ length: 8 }, (unused, index) => ({ type: 'job/registered', data: { owner: `old-owner-${index}` } }))
+    const events = [
+      ...owners,
+      { type: 'job/registered', data: { owner: 'session-origin' } },
+      { type: 'compaction/summary' },
+      { type: 'compaction/summary' },
+    ]
+    const order = []
+    const controller = {
+      create: async () => { order.push('create'); return { sessionId: 'successor-many-owners' } },
+      prompt: async () => { order.push('prompt'); return { accepted: true } },
+    }
+    const h = makeHarness({
+      tokens: 400,
+      events,
+      children: [childAgent({ id: 'session-origin', origin: 'ordinary', lastType: 'step/start' })],
+      services: { llm: llmReturning('# H'), skills, sessionController: controller },
+    })
+    apply(h.ctx, { handoffDir: join(directory, 'many-owners') })
+    await h.emission()
+    assert.deepEqual(order, [], 'the nearest ancestor is still being scanned')
+    assert.ok(h.logs.some(([, text]) => text.includes('ancestor session')))
   })
 
   console.log(`\n${passes.length} checks passed`)

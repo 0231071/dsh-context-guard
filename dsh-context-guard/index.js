@@ -47,10 +47,13 @@ Redact secrets, credentials, and personal data.`
 const IDLE_WAIT_MS = 5_000
 
 /** Reported on activation so a trace identifies which build is live. */
-const VERSION = '0.2.4'
+const VERSION = '0.2.5'
 
 /** Largest output budget a truncated summarization retries with. */
 const HANDOFF_TOKEN_CEILING = 32_000
+
+/** Most distinct ancestor ids recovered from one log before the scan stops. */
+const MAX_ANCESTORS = 8
 
 /** The extra framing appended after the skill instructions. */
 const HANDOFF_RULES = `Rules for this document:
@@ -153,12 +156,21 @@ export function apply(ctx, config) {
     // A fork continues the work of the session it was copied from, including the
     // fact that this line already has a successor. Creating a second one would
     // put two sessions on the same job.
+    const inherited = await inheritedHandoff(session)
+    if (inherited === undefined) return
+    state.handedOff = true
+    trace(`hydrated: ${shortId(inherited)} was handed off before; this fork continues it`)
+  }
+
+  /**
+   * @param session - session being evaluated.
+   * @returns the ancestor whose handoff this session inherits, when there is one.
+   */
+  async function inheritedHandoff(session) {
     for (const ancestor of ancestorsOf(session)) {
-      if (!(await handedOffBefore(ancestor))) continue
-      state.handedOff = true
-      trace(`hydrated: ${shortId(ancestor)} was handed off before; this fork continues it`)
-      return
+      if (await handedOffBefore(ancestor)) return ancestor
     }
+    return undefined
   }
 
   /** Where the durable handoff record lives; beside the documents. */
@@ -203,6 +215,9 @@ export function apply(ctx, config) {
       await mkdir(dirname(ledgerPath), { recursive: true })
       await writeFile(ledgerPath, `${JSON.stringify(Object.fromEntries(ledger), null, 2)}\n`, 'utf8')
     } catch (error) {
+      // A failed write means the record does not survive a restart, so say so where
+      // the user can see it instead of only in the decision trace.
+      warnOnce(`the handoff record could not be written, so a restart may repeat it: ${messageOf(error)}`)
       trace(`handoff ledger could not be written: ${messageOf(error)}`)
     }
   }
@@ -248,6 +263,20 @@ export function apply(ctx, config) {
       // This is the only handoff entry point: it requires the configured number
       // of recorded compactions, so an uncompacted session is never moved.
       const worn = compactions >= policy.minCompactionsBeforeHandoff && ratio >= policy.handoffRatio
+      if (worn && !state.handedOff) {
+        // The lineage record is checked again on every worn turn, not just on the
+        // first sight of this session: the source session may be handed off after
+        // this fork was created, and a second successor would duplicate the work.
+        const inherited = await inheritedHandoff(session)
+        if (inherited !== undefined) {
+          state.handedOff = true
+          trace(`handoff: ${shortId(inherited)} was handed off before; this fork continues it`)
+          ctx.logger.info(
+            `context-guard: ${shortId(session.id)} continues a line that already has a successor; `
+            + 'it keeps being compacted but is not handed off again',
+          )
+        }
+      }
       if (worn && !state.handedOff) {
         const pending = pendingWork(session)
         if (pending.descendants.length === 0 && pending.ancestors.length === 0) {
@@ -468,9 +497,11 @@ export function apply(ctx, config) {
    * Session ids this log was inherited from.
    *
    * A fork copies the source log verbatim and records nothing in its header about
-   * where it came from, so the copied records are the only durable pointer back:
-   * a background job keeps the id of the session that ran it. Those ids name the
-   * sessions whose work this one continues.
+   * where it came from, so the copied records are the only durable pointer back.
+   * Two of them survive: a background job keeps the id of the session that ran it,
+   * and the spawn catalog keeps the id of every child — whose own session still
+   * names the pre-fork id as its parent. The log is scanned from its end, so the
+   * nearest ancestor is found before the cap can cut it off.
    *
    * @param session - session to inspect.
    * @returns ancestor ids, or an empty list when the log cannot be read.
@@ -479,15 +510,39 @@ export function apply(ctx, config) {
     const events = recordedEvents(session)
     if (events === undefined) return []
     const found = new Set()
-    for (const event of events) {
+    for (let index = events.length - 1; index >= 0 && found.size < MAX_ANCESTORS; index -= 1) {
+      const event = events[index]
       if (event.type !== 'job/registered' && event.type !== 'job/settled') continue
       const owner = event.data?.owner
       if (typeof owner !== 'string' || owner.length === 0) continue
       if (owner === session.id) continue
       found.add(owner)
-      if (found.size >= 8) break
+    }
+    // A session that only ever spawned subagents has no job record to copy, so
+    // fall back to the copied spawn catalog and each live child's own lineage.
+    for (let index = events.length - 1; index >= 0 && found.size < MAX_ANCESTORS; index -= 1) {
+      if (events[index].type !== 'subagent/catalog') continue
+      const childId = events[index].data?.childId
+      if (typeof childId !== 'string') continue
+      const parent = liveParent(childId)
+      if (parent === undefined || parent === session.id) continue
+      found.add(parent)
     }
     return [...found]
+  }
+
+  /**
+   * @param id - child session id.
+   * @returns the parent recorded by that live session, if it can be read.
+   */
+  function liveParent(id) {
+    try {
+      const child = ctx.agents.get(id)
+      const parent = child?.session?.header?.parentSession
+      return typeof parent === 'string' ? parent : undefined
+    } catch {
+      return undefined
+    }
   }
 
   /**
@@ -552,7 +607,7 @@ export function apply(ctx, config) {
       parts.push(`${pending.descendants.length} subagent session(s) still working (${ids})`)
     }
     if (pending.ancestors.length > 0) {
-      parts.push(`ancestor session ${pending.ancestors.map(shortId).join(',')} is still working`)
+      parts.push(`ancestor session(s) ${pending.ancestors.map(shortId).join(',')} still working`)
     }
     return parts.join('; ')
   }
@@ -573,20 +628,28 @@ export function apply(ctx, config) {
   }
 
   /**
-   * @param session - descendant session.
-   * @returns whether its log stops short of a turn end, i.e. it is still working.
+   * @param session - descendant or ancestor session.
+   * @returns whether its last recorded turn never closed, i.e. it is still working.
+   *
+   * The verdict is an open turn, not "the last event is not a closer": an idle
+   * session routinely ends on `workspace/changes`, `compaction/end`, `job/settled`
+   * or `session/title`, and reading any of those as work in progress would hold
+   * every handoff on this line back forever.
    */
   function midWork(session) {
-    if (typeof session.snapshotEvents !== 'function') return false
-    let events
-    try {
-      events = session.snapshotEvents()
-    } catch {
-      return false
+    const events = recordedEvents(session)
+    // Fail open: without a readable log an open turn cannot be told from a closed
+    // one, and blocking handoffs on that would strand the session instead.
+    if (events === undefined) return false
+    let lastStart = -1
+    let lastClose = -1
+    for (let index = 0; index < events.length; index += 1) {
+      const event = events[index]
+      const at = typeof event.seq === 'number' ? event.seq : index
+      if (event.type === 'turn/start') lastStart = at
+      else if (event.type === 'turn/end' || event.type === 'session/end') lastClose = at
     }
-    if (!Array.isArray(events) || events.length === 0) return false
-    const type = events[events.length - 1]?.type
-    return type !== 'turn/end' && type !== 'session/end' && type !== 'session/end-seed'
+    return lastStart > lastClose
   }
 
   /**

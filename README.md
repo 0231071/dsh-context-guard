@@ -26,7 +26,7 @@ the source session's workspace and continues autonomously from the document.
 ```
 dsh-context-guard/     the bundle: index.js, cordis.patch.yml, package.json,
                        locale/*.json, icon.svg, README.md
-tests/guard.test.mjs   29 offline checks against stubbed Cordis surfaces
+tests/guard.test.mjs   41 offline checks against stubbed Cordis surfaces
 ```
 
 ## Install
